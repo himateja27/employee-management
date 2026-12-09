@@ -62,6 +62,24 @@ GROUP BY employee_id HAVING COUNT(*) > 1;
 
 If `employee_id` is already the sole primary key, do not run the migration. If another primary key exists, or the checks find NULL or duplicate IDs, stop and resolve those conditions separately without deleting existing rows. Back up the table and review the schema before manually running `migrations/add_employee_primary_key.sql` with a suitably privileged TiDB client. The migration adds a non-clustered primary key and is never run by the application.
 
+## Deploy with Render and Vercel
+
+Set `FRONTEND_ORIGINS` on the Render backend. Include every deployed or local frontend origin that must access the API, separated by commas:
+
+```bash
+FRONTEND_ORIGINS=http://localhost:5173,https://your-app.vercel.app
+```
+
+Redeploy Render after changing CORS configuration.
+
+Set `VITE_API_URL` on the Vercel frontend:
+
+```bash
+VITE_API_URL=https://your-backend.onrender.com
+```
+
+Do not include a trailing slash. Redeploy Vercel after setting or changing the variable. This makes the browser call Render directly instead of treating `/employees` as a Vercel route.
+
 ## Tests
 
 ```bash

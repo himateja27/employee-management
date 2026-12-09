@@ -5,11 +5,18 @@ import './App.css'
 const PAGE_SIZE = 10
 const emptyForm = { employee_id: '', employee_name: '', salary: '' }
 const numberFormat = new Intl.NumberFormat('en-US')
+const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || 'https://employee-management-jqti.onrender.com'
+).replace(/\/$/, '')
+
+function apiUrl(path) {
+  return `${API_BASE_URL}${path}`
+}
 
 async function request(path, options = {}) {
   let response
   try {
-    response = await fetch(path, options)
+    response = await fetch(apiUrl(path), options)
   } catch (error) {
     if (error.name === 'AbortError') throw error
     throw new Error('Unable to reach the employee service.')

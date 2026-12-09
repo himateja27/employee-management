@@ -113,6 +113,32 @@ def test_failed_writes_roll_back(client, monkeypatch, method):
     assert api.get("/employees/1").json()["salary"] == 100
 
 
+def test_cors_allows_vercel_frontend(client):
+    api, _ = client
+    response = api.options(
+        "/employees",
+        headers={
+            "Origin": "https://employee-management.vercel.app",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://employee-management.vercel.app"
+
+
+def test_cors_allows_configured_local_frontend(client):
+    api, _ = client
+    response = api.options(
+        "/employees",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
 def test_tidb_connection_uses_verified_tls_and_structured_url(monkeypatch):
     for key, value in {"TIDB_HOST": "example.invalid", "TIDB_PORT": "4000", "TIDB_USER": "user", "TIDB_PASSWORD": "p@ss:/word", "TIDB_DB_NAME": "employees", "TIDB_CA_PATH": ssl.get_default_verify_paths().cafile}.items():
         monkeypatch.setenv(key, value)
