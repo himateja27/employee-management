@@ -1,43 +1,48 @@
-import os
+import logging
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.database import get_session
+from app.auth import require_session, router as session_router
+from app.database import DatabaseConfigurationError, get_session
 from app.models import Employee
 from app.schemas import EmployeeCreate, EmployeeRead, EmployeeUpdate
 
 app = FastAPI(title="Employee API")
-
-allowed_origins = [
-    origin.strip()
-    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",")
-    if origin.strip()
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_origin_regex=r"https://([a-z0-9-]+\.)*vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+logger = logging.getLogger(__name__)
+employees = APIRouter(prefix="/employees", dependencies=[Depends(require_session)])
 SessionDependency = Annotated[Session, Depends(get_session)]
+
+
+@app.middleware("http")
+async def disable_response_caching(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/healthz", include_in_schema=False)
+def liveness():
+    return {"status": "ok"}
 
 
 @app.get("/health")
 def health(session: SessionDependency):
     try:
         session.execute(text("SELECT 1"))
-        return {"status": "healthy", "database": "connected"}
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database unavailable") from None
+    return {"status": "healthy", "database": "connected"}
+
+
+@app.exception_handler(DatabaseConfigurationError)
+def database_config_error_handler(request: Request, exc: DatabaseConfigurationError):
+    logger.error("Database configuration: %s", exc)
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -45,7 +50,7 @@ def database_error_handler(request: Request, exc: SQLAlchemyError):
     return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
 
 
-@app.post("/employees", response_model=EmployeeRead, status_code=status.HTTP_201_CREATED)
+@employees.post("", response_model=EmployeeRead, status_code=status.HTTP_201_CREATED)
 def create_employee(data: EmployeeCreate, session: SessionDependency):
     employee = Employee(**data.model_dump())
     session.add(employee)
@@ -62,7 +67,7 @@ def create_employee(data: EmployeeCreate, session: SessionDependency):
     return employee
 
 
-@app.get("/employees", response_model=list[EmployeeRead])
+@employees.get("", response_model=list[EmployeeRead])
 def list_employees(
     session: SessionDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
@@ -73,7 +78,7 @@ def list_employees(
     ).all()
 
 
-@app.get("/employees/{employee_id}", response_model=EmployeeRead)
+@employees.get("/{employee_id}", response_model=EmployeeRead)
 def get_employee(employee_id: int, session: SessionDependency):
     employee = session.get(Employee, employee_id)
     if employee is None:
@@ -81,7 +86,7 @@ def get_employee(employee_id: int, session: SessionDependency):
     return employee
 
 
-@app.patch("/employees/{employee_id}", response_model=EmployeeRead)
+@employees.patch("/{employee_id}", response_model=EmployeeRead)
 def update_employee(employee_id: int, data: EmployeeUpdate, session: SessionDependency):
     employee = get_employee(employee_id, session)
     for field, value in data.model_dump(exclude_unset=True).items():
@@ -94,7 +99,7 @@ def update_employee(employee_id: int, data: EmployeeUpdate, session: SessionDepe
     return employee
 
 
-@app.delete("/employees/{employee_id}", status_code=status.HTTP_204_NO_CONTENT)
+@employees.delete("/{employee_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_employee(employee_id: int, session: SessionDependency):
     employee = get_employee(employee_id, session)
     try:
@@ -104,3 +109,7 @@ def delete_employee(employee_id: int, session: SessionDependency):
         session.rollback()
         raise
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+app.include_router(session_router)
+app.include_router(employees)

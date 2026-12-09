@@ -1,3 +1,4 @@
+import secrets
 import ssl
 
 import pytest
@@ -7,14 +8,16 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import database
+from app import auth, database
 from app.database import Base, get_session
 from app.main import app
 from app.models import Employee
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    password = secrets.token_urlsafe(32)
+    monkeypatch.setenv("EMPLOYEE_ADMIN_PASSWORD", password)
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -26,10 +29,44 @@ def client():
             yield session
 
     app.dependency_overrides[get_session] = override_session
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="https://testserver", headers={"X-Employee-Request": "1"}) as test_client:
+        response = test_client.post("/session", json={"password": password})
+        assert response.status_code == 204
         yield test_client, factory
+        test_client.delete("/session")
     app.dependency_overrides.clear()
     engine.dispose()
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("get", "/employees"), ("post", "/employees"), ("get", "/employees/1"),
+    ("patch", "/employees/1"), ("delete", "/employees/1"),
+])
+def test_anonymous_requests_cannot_access_employee_data(method, path):
+    with TestClient(app, base_url="https://testserver") as api:
+        response = api.request(method, path, json={} if method in {"post", "patch"} else None)
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_session_cookie_and_sign_out(monkeypatch):
+    password = secrets.token_urlsafe(32)
+    monkeypatch.setenv("EMPLOYEE_ADMIN_PASSWORD", password)
+    with TestClient(app, base_url="https://testserver") as api:
+        headers = {"X-Employee-Request": "1"}
+        assert api.get("/healthz").status_code == 200
+        assert api.post("/session", json={"password": password}).status_code == 403
+        assert api.post("/session", json={"password": "invalid"}, headers=headers).status_code == 401
+        response = api.post("/session", json={"password": password}, headers=headers)
+        assert response.status_code == 204
+        cookie = response.headers["set-cookie"]
+        assert cookie.startswith(f"{auth.COOKIE_NAME}=")
+        assert "Secure" in cookie and "HttpOnly" in cookie and "SameSite=strict" in cookie
+        assert response.headers["cache-control"] == "no-store"
+        assert api.get("/session").status_code == 204
+        assert api.delete("/employees/1").status_code == 403
+        assert api.delete("/session", headers=headers).status_code == 204
+        assert api.get("/session", headers={"Cookie": cookie.split(";", 1)[0]}).status_code == 401
 
 
 def test_crud_pagination_and_nullable_existing_rows(client):
@@ -113,34 +150,14 @@ def test_failed_writes_roll_back(client, monkeypatch, method):
     assert api.get("/employees/1").json()["salary"] == 100
 
 
-def test_cors_allows_vercel_frontend(client):
-    api, _ = client
-    response = api.options(
-        "/employees",
-        headers={
-            "Origin": "https://employee-management.vercel.app",
-            "Access-Control-Request-Method": "POST",
-        },
-    )
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "https://employee-management.vercel.app"
-
-
-def test_cors_allows_configured_local_frontend(client):
-    api, _ = client
-    response = api.options(
-        "/employees",
-        headers={
-            "Origin": "http://localhost:5173",
-            "Access-Control-Request-Method": "POST",
-        },
-    )
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
-
-
-def test_tidb_connection_uses_verified_tls_and_structured_url(monkeypatch):
-    for key, value in {"TIDB_HOST": "example.invalid", "TIDB_PORT": "4000", "TIDB_USER": "user", "TIDB_PASSWORD": "p@ss:/word", "TIDB_DB_NAME": "employees", "TIDB_CA_PATH": ssl.get_default_verify_paths().cafile}.items():
+@pytest.mark.parametrize("ca_path", [None, ssl.get_default_verify_paths().cafile])
+def test_tidb_connection_uses_verified_tls_and_structured_url(monkeypatch, ca_path):
+    monkeypatch.setattr(database, "load_dotenv", lambda: None)
+    monkeypatch.delenv("TIDB_PORT", raising=False)
+    monkeypatch.delenv("TIDB_CA_PATH", raising=False)
+    if ca_path:
+        monkeypatch.setenv("TIDB_CA_PATH", ca_path)
+    for key, value in {"TIDB_HOST": "example.invalid", "TIDB_USER": "user", "TIDB_PASSWORD": "p@ss:/word", "TIDB_DB_NAME": "employees"}.items():
         monkeypatch.setenv(key, value)
     captured = {}
     def fake_create_engine(url, **kwargs):
@@ -151,6 +168,7 @@ def test_tidb_connection_uses_verified_tls_and_structured_url(monkeypatch):
     try:
         database.get_session_factory()
         assert captured["url"].drivername == "mysql+pymysql"
+        assert captured["url"].port == 4000
         assert captured["url"].password == "p@ss:/word"
         assert captured["connect_args"]["ssl"].verify_mode == ssl.CERT_REQUIRED
         assert captured["connect_args"]["ssl"].check_hostname
@@ -164,7 +182,20 @@ def test_missing_ca_file_fails_closed(monkeypatch):
         monkeypatch.setenv(key, value)
     database.get_session_factory.cache_clear()
     try:
-        with pytest.raises(OSError):
+        with pytest.raises(database.DatabaseConfigurationError, match="TIDB_CA_PATH"):
             database.get_session_factory()
     finally:
         database.get_session_factory.cache_clear()
+
+
+def test_missing_tidb_settings_return_service_unavailable(monkeypatch, caplog):
+    monkeypatch.setattr(database, "load_dotenv", lambda: None)
+    monkeypatch.delenv("TIDB_HOST", raising=False)
+    database.get_session_factory.cache_clear()
+    with TestClient(app) as api:
+        assert api.get("/healthz").status_code == 200
+        response = api.get("/health")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Database unavailable"}
+    assert "TIDB_HOST" not in response.text
+    assert "TIDB_HOST" in caplog.text

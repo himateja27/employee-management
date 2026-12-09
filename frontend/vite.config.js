@@ -6,7 +6,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/employees': process.env.VITE_API_URL || 'http://127.0.0.1:8000',
+      '/employees': 'http://127.0.0.1:8000',
+      '/session': 'http://127.0.0.1:8000',
     },
   },
 })

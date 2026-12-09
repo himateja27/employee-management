@@ -1,34 +1,45 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ArrowDownUp, ArrowLeft, ArrowRight, BriefcaseBusiness, Check, ChevronDown, CircleAlert, Database, LayoutGrid, LoaderCircle, Pencil, Plus, RefreshCw, Search, Trash2, UsersRound, X } from 'lucide-react'
 import './App.css'
 
 const PAGE_SIZE = 10
 const emptyForm = { employee_id: '', employee_name: '', salary: '' }
 const numberFormat = new Intl.NumberFormat('en-US')
-const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || 'https://employee-management-jqti.onrender.com'
-).replace(/\/$/, '')
 
-function apiUrl(path) {
-  return `${API_BASE_URL}${path}`
-}
+class SignInRequired extends Error {}
 
 async function request(path, options = {}) {
+  const headers = new Headers(options.headers)
+  if (options.method && options.method !== 'GET') headers.set('X-Employee-Request', '1')
   let response
   try {
-    response = await fetch(apiUrl(path), options)
+    response = await fetch(path, { ...options, headers })
   } catch (error) {
     if (error.name === 'AbortError') throw error
     throw new Error('Unable to reach the employee service.')
   }
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}))
+    const { detail } = (await response.json().catch(() => null)) ?? {}
+    if (response.status === 401) throw new SignInRequired(typeof detail === 'string' ? detail : 'Sign in required.')
+    if (response.status === 503 && path === '/session') throw new Error('Employee sign-in is unavailable. Try again later.')
     if (response.status === 409) throw new Error('An employee with this ID already exists.')
-    if (response.status === 404) throw new Error('This employee no longer exists.')
+    if (response.status === 404) {
+      if (/^\/employees\/-?\d+$/.test(path) && detail === 'Employee not found') {
+        throw new Error('This employee no longer exists.')
+      }
+      throw new Error('The employee service route is unavailable.')
+    }
     if (response.status === 422) throw new Error('Check the employee details and try again.')
-    throw new Error(typeof data.detail === 'string' && response.status < 500 ? data.detail : 'Unable to load employee data. Check your database connection and try again.')
+    if (response.status === 503) throw new Error('The employee database is unavailable. Try again later.')
+    throw new Error(typeof detail === 'string' && response.status < 500 ? detail : 'The employee service could not complete the request. Try again later.')
   }
-  return response.status === 204 ? null : response.json()
+  if (response.status === 204) return null
+  if (!response.headers.get('Content-Type')?.includes('application/json')) {
+    throw new Error('The employee service returned an unexpected response.')
+  }
+  return response.json().catch(() => {
+    throw new Error('The employee service returned an unexpected response.')
+  })
 }
 
 function initials(name) {
@@ -36,6 +47,79 @@ function initials(name) {
 }
 
 function App() {
+  const [signedIn, setSignedIn] = useState(null)
+  const [password, setPassword] = useState('')
+  const [signInError, setSignInError] = useState('')
+  const [signingIn, setSigningIn] = useState(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    request('/session', { signal: controller.signal })
+      .then(() => setSignedIn(true))
+      .catch((error) => {
+        if (error.name === 'AbortError') return
+        setSignedIn(false)
+        if (!(error instanceof SignInRequired)) setSignInError(error.message)
+      })
+    return () => controller.abort()
+  }, [])
+
+  const requestEmployee = useCallback(async (path, options) => {
+    try {
+      return await request(path, options)
+    } catch (error) {
+      if (error instanceof SignInRequired) setSignedIn(false)
+      throw error
+    }
+  }, [])
+
+  async function signIn(event) {
+    event.preventDefault()
+    setSigningIn(true)
+    setSignInError('')
+    try {
+      await request('/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      })
+      setSignedIn(true)
+    } catch (error) {
+      setSignInError(error.message)
+    } finally {
+      setPassword('')
+      setSigningIn(false)
+    }
+  }
+
+  async function signOut() {
+    await requestEmployee('/session', { method: 'DELETE' })
+    setSignedIn(false)
+  }
+
+  if (signedIn) return <EmployeeDirectory requestEmployee={requestEmployee} onSignOut={signOut} />
+
+  return (
+    <main className="sign-in">
+      <section className="modal" aria-labelledby="sign-in-title">
+        <span className="modal-icon"><UsersRound size={22} /></span>
+        <h1 id="sign-in-title">Employee directory</h1>
+        {signedIn === null ? <p role="status">Checking your session…</p> : (
+          <form onSubmit={signIn} aria-busy={signingIn}>
+            <label className="field">
+              Password
+              <input type="password" name="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required maxLength={256} disabled={signingIn} />
+            </label>
+            {signInError && <p className="form-error" role="alert">{signInError}</p>}
+            <button className="button primary" type="submit" disabled={signingIn}>{signingIn ? 'Signing in…' : 'Sign in'}</button>
+          </form>
+        )}
+      </section>
+    </main>
+  )
+}
+
+function EmployeeDirectory({ requestEmployee, onSignOut }) {
   const [employees, setEmployees] = useState([])
   const [offset, setOffset] = useState(0)
   const [refresh, setRefresh] = useState(0)
@@ -48,6 +132,7 @@ function App() {
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState(null)
   const [openingId, setOpeningId] = useState(null)
+  const [signingOut, setSigningOut] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -55,7 +140,7 @@ function App() {
       setLoading(true)
       setLoadError('')
       try {
-        const data = await request(`/employees?limit=${PAGE_SIZE + 1}&offset=${offset}`, { signal: controller.signal })
+        const data = await requestEmployee(`/employees?limit=${PAGE_SIZE + 1}&offset=${offset}`, { signal: controller.signal })
         setEmployees(data)
       } catch (error) {
         if (error.name !== 'AbortError') {
@@ -68,7 +153,7 @@ function App() {
     }
     load()
     return () => controller.abort()
-  }, [offset, refresh])
+  }, [offset, refresh, requestEmployee])
 
   useEffect(() => {
     if (!modal) return undefined
@@ -83,6 +168,17 @@ function App() {
   const visibleEmployees = pageEmployees.filter((employee) => `${employee.employee_id} ${employee.employee_name ?? ''}`.toLowerCase().includes(filter.toLowerCase()))
   const hasNext = employees.length > PAGE_SIZE
 
+  async function signOut() {
+    setSigningOut(true)
+    try {
+      await onSignOut()
+    } catch (error) {
+      setNotice({ message: error.message, error: true })
+    } finally {
+      setSigningOut(false)
+    }
+  }
+
   function showCreate() {
     setForm(emptyForm)
     setFormError('')
@@ -94,7 +190,7 @@ function App() {
     setOpeningId(employee.employee_id)
     setNotice(null)
     try {
-      const current = await request(`/employees/${employee.employee_id}`)
+      const current = await requestEmployee(`/employees/${employee.employee_id}`)
       setForm({ employee_id: String(current.employee_id), employee_name: current.employee_name ?? '', salary: current.salary == null ? '' : String(current.salary) })
       setFormError('')
       setModal({ type: 'edit', employee: current })
@@ -148,7 +244,7 @@ function App() {
     setSaving(true)
     setFormError('')
     try {
-      await request(isEdit ? `/employees/${id}` : '/employees', {
+      await requestEmployee(isEdit ? `/employees/${id}` : '/employees', {
         method: isEdit ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
@@ -167,7 +263,7 @@ function App() {
     setSaving(true)
     setFormError('')
     try {
-      await request(`/employees/${modal.employee.employee_id}`, { method: 'DELETE' })
+      await requestEmployee(`/employees/${modal.employee.employee_id}`, { method: 'DELETE' })
       setModal(null)
       setNotice({ message: 'Employee deleted.' })
       if (pageEmployees.length === 1 && offset > 0) setOffset(Math.max(0, offset - PAGE_SIZE))
@@ -189,7 +285,7 @@ function App() {
       </aside>
 
       <main className="main">
-        <header className="topbar"><div className="breadcrumb"><span>Workspace</span><span className="crumb-separator">/</span><strong>Employees</strong></div><span className="topbar-label"><span className="status-dot" /> EMPLOYEE DIRECTORY</span></header>
+        <header className="topbar"><div className="breadcrumb"><span>Workspace</span><span className="crumb-separator">/</span><strong>Employees</strong></div><button className="button secondary" type="button" onClick={signOut} disabled={signingOut}>{signingOut ? 'Signing out…' : 'Sign out'}</button></header>
         <div className="content">
           <div className="page-heading"><div><div className="eyebrow"><span /> PEOPLE MANAGEMENT</div><h1>Employees<span>.</span></h1><p>Your people, all in one place.</p></div><button className="button primary" onClick={showCreate}><Plus size={18} /> Add employee</button></div>
           <div className="summary-strip"><div className="summary-icon"><UsersRound size={20} /></div><div><span className="summary-label">EMPLOYEE DIRECTORY</span><strong>{loading ? 'Loading records' : loadError ? 'Connection unavailable' : `${pageEmployees.length} ${pageEmployees.length === 1 ? 'employee' : 'employees'} on this page`}</strong></div><div className="summary-decoration"><span /><span /><span /><span /></div></div>
