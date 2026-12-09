@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,15 @@ app.add_middleware(
 )
 
 SessionDependency = Annotated[Session, Depends(get_session)]
+
+
+@app.get("/health")
+def health(session: SessionDependency):
+    try:
+        session.execute(text("SELECT 1"))
+        return {"status": "healthy", "database": "connected"}
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Database unavailable") from None
 
 
 @app.exception_handler(SQLAlchemyError)

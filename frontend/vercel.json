@@ -1,5 +1,7 @@
 {
   "rewrites": [
+    { "source": "/employees", "destination": "https://employee-management-jqti.onrender.com/employees" },
+    { "source": "/employees/:path*", "destination": "https://employee-management-jqti.onrender.com/employees/:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
