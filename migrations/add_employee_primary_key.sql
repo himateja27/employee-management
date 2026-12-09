@@ -1,0 +1,1 @@
+ALTER TABLE simple_db.employee ADD PRIMARY KEY (employee_id) NONCLUSTERED;
